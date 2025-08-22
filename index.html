@@ -37,7 +37,7 @@
     <div id="app" class="app-container p-4 md:p-8">
 
         <!-- ローディング画面 -->
-        <div id="loading-screen" class="fixed inset-0 bg-white bg-opacity-75 flex items-center justify-center z-50">
+        <div id="loading-screen" class="hidden fixed inset-0 bg-white bg-opacity-75 flex items-center justify-center z-50">
             <div class="animate-spin rounded-full h-16 w-16 border-t-4 border-b-4 border-blue-500"></div>
         </div>
 
@@ -120,6 +120,12 @@
                             <input type="password" id="new-student-password" class="w-full border rounded-lg p-2 mb-2" placeholder="児童のパスワード">
                             <input type="number" id="initial-balance" class="w-full border rounded-lg p-2 mb-2" placeholder="初期マネー">
                             <button id="add-student-btn" class="w-full bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-lg transition duration-300">追加する</button>
+                        </div>
+                        <div class="border-t pt-6">
+                            <h3 class="font-semibold mb-2">CSVで一括登録</h3>
+                            <input type="file" id="csv-file-input" accept=".csv" class="w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 mb-2">
+                            <button id="bulk-register-btn" class="w-full bg-purple-500 hover:bg-purple-600 text-white font-bold py-2 px-4 rounded-lg transition duration-300">登録する</button>
+                            <a href="#" id="csv-template-link" class="text-sm text-blue-600 hover:underline mt-2 inline-block">登録用のひな形(CSV)をダウンロード</a>
                         </div>
                         <div>
                             <h3 class="font-semibold mb-2">児童にお金をわたす</h3>
@@ -1109,6 +1115,117 @@
                 }
             );
         }
+        
+        function downloadCSVTemplate(event) {
+            event.preventDefault();
+            const csvContent = "data:text/csv;charset=utf-8,\uFEFF" // BOM for Excel
+                + "名前,パスワード,初期マネー,児童ID\n"
+                + "山田 太郎,password123,1000,1001\n"
+                + "鈴木 花子,pass5678,500,\n";
+            
+            const encodedUri = encodeURI(csvContent);
+            const link = document.createElement("a");
+            link.setAttribute("href", encodedUri);
+            link.setAttribute("download", "児童登録ひな形.csv");
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+        }
+
+        async function bulkRegisterStudents() {
+            const fileInput = document.getElementById('csv-file-input');
+            if (fileInput.files.length === 0) {
+                showModal("CSVファイルを選択してください。");
+                return;
+            }
+            const file = fileInput.files[0];
+            
+            showLoading();
+
+            const reader = new FileReader();
+            reader.onload = async function(event) {
+                const csvData = event.target.result;
+                const lines = csvData.split(/\r\n|\n/);
+                const studentsToRegister = [];
+                const errors = [];
+
+                for (let i = 1; i < lines.length; i++) {
+                    const line = lines[i].trim();
+                    if (line === "") continue;
+
+                    const [name, password, balanceStr, studentId] = line.split(',');
+                    const balance = parseInt(balanceStr, 10);
+
+                    if (!name || !password || isNaN(balance)) {
+                        errors.push(`行 ${i + 1}: データが不正です。「${line}」`);
+                        continue;
+                    }
+                     if (password.length < 4) {
+                        errors.push(`行 ${i + 1}: パスワードは4文字以上で設定してください。「${name}」`);
+                        continue;
+                    }
+
+                    studentsToRegister.push({ name, password, balance, studentId: studentId ? studentId.trim() : null });
+                }
+
+                if (errors.length > 0) {
+                    showModal(`CSVファイルにエラーがあります:<br><br>${errors.join('<br>')}`);
+                    hideLoading();
+                    return;
+                }
+                
+                if (studentsToRegister.length === 0) {
+                    showModal("登録する児童データが見つかりませんでした。");
+                    hideLoading();
+                    return;
+                }
+
+                try {
+                    const batch = writeBatch(db);
+                    const studentsRef = collection(db, `artifacts/${appId}/public/data/students`);
+                    
+                    const studentsWithIds = [];
+                    for (const student of studentsToRegister) {
+                         let studentId = student.studentId;
+                         if (!studentId) {
+                             let isUnique = false;
+                             while (!isUnique) {
+                                const potentialId = Math.floor(1000 + Math.random() * 9000).toString();
+                                const q = query(studentsRef, where("studentId", "==", potentialId));
+                                const querySnapshot = await getDocs(q);
+                                if (querySnapshot.empty) {
+                                    studentId = potentialId;
+                                    isUnique = true;
+                                }
+                             }
+                         }
+                         studentsWithIds.push({ ...student, studentId });
+                    }
+
+                    studentsWithIds.forEach(student => {
+                        const newStudentRef = doc(studentsRef);
+                        batch.set(newStudentRef, {
+                            name: student.name,
+                            studentId: student.studentId,
+                            password: student.password,
+                            balance: student.balance,
+                            createdAt: serverTimestamp()
+                        });
+                    });
+
+                    await batch.commit();
+                    showModal(`${studentsWithIds.length}人の児童を一括で登録しました。`);
+                    fileInput.value = ''; // Reset file input
+
+                } catch (error) {
+                    console.error("Error bulk registering students:", error);
+                    showModal("一括登録中にエラーが発生しました。");
+                } finally {
+                    hideLoading();
+                }
+            };
+            reader.readAsText(file);
+        }
 
         // --- イベントリスナー ---
         document.getElementById('teacher-role-btn').addEventListener('click', checkTeacherSetup);
@@ -1161,6 +1278,9 @@
         });
         document.getElementById('bulk-deposit-btn').addEventListener('click', () => bulkTransaction('deposit'));
         document.getElementById('bulk-withdraw-btn').addEventListener('click', () => bulkTransaction('withdraw'));
+        
+        document.getElementById('csv-template-link').addEventListener('click', downloadCSVTemplate);
+        document.getElementById('bulk-register-btn').addEventListener('click', bulkRegisterStudents);
 
         document.getElementById('sort-students').addEventListener('change', () => renderStudentList());
         document.getElementById('show-historical-btn').addEventListener('click', showHistoricalView);
